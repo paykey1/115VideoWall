@@ -6,6 +6,7 @@ internal sealed class BrowserTabPage(string title) : Panel
 {
     internal string Title { get; set; } = title;
     internal Bitmap? Icon { get; set; }
+    internal string? PendingAddress { get; set; }
 
     protected override void Dispose(bool disposing)
     {

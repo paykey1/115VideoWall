@@ -41,6 +41,7 @@ internal sealed partial class MainForm : BorderlessWindow
     private bool _editingLogin;
     private readonly ToolbarIconButton _bookmarks;
     private readonly Button _reopenTab;
+    private readonly Button _restoreBrowserTabs;
     private readonly Button _forward;
     private readonly Button _reload;
     private readonly Button _newTab;
@@ -68,6 +69,10 @@ internal sealed partial class MainForm : BorderlessWindow
         _data = data;
         _log = log;
         _gridFile = new LocalJsonFile<WallGridSettings>(data, "wall-grid", log);
+        _lastPlaybackFile = new LocalJsonFile<LastPlayback>(data, "last-playback", log);
+        _cleanupFile = new LocalJsonFile<CleanupOptions>(data, "cloud-cleanup", log);
+        if (_cleanupFile.Read() is { Valid: true } cleanup)
+            _cleanupOptions = cleanup;
         _shortcutFile = new LocalJsonFile<BossShortcut>(data, "shortcuts", log);
         if (_gridFile.Read() is { Valid: true } savedGrid)
             _gridSettings = savedGrid;
@@ -75,6 +80,19 @@ internal sealed partial class MainForm : BorderlessWindow
         _browserData = new BrowserDataStore(data, log);
         _restoreWallFullscreen = _windowLayouts.Get("wall")?.Fullscreen == true;
         _site = site ?? new SitePolicy();
+        _browserSessionFile = new LocalJsonFile<BrowserTabSession>(data, "last-browser-tabs", log);
+        _previousBrowserTabs = (_browserSessionFile.Read()?.Addresses ?? [])
+            .Select(RememberableBrowserAddress).OfType<string>().Take(BrowserCapacity - 1).ToArray();
+        var savedPlayback = _lastPlaybackFile.Read();
+        _lastPlayback = (savedPlayback?.Addresses ?? []).Select(_site.ResumePlayerAddress)
+            .OfType<string>().Distinct().Take(TotalCapacity).ToArray();
+        _lastPlaybackWalls = (savedPlayback?.Walls ?? []).OfType<LastPlaybackWall>().Take(TotalCapacity).ToArray();
+        foreach (var (address, seconds) in savedPlayback?.Positions ?? [])
+        {
+            if (_site.ResumePlayerAddress(address) is { } stable && _lastPlayback.Contains(stable) &&
+                double.IsFinite(seconds) && seconds >= 0)
+                _lastPlaybackPositions[stable] = seconds;
+        }
         _loginStore = loginStore;
         Text = "115 Browser";
         ClientSize = new Size(1080, 760);
@@ -138,6 +156,8 @@ internal sealed partial class MainForm : BorderlessWindow
         _newTab = AddIcon(tabActions, ToolbarIcon.NewTab, "New tab", async (_, _) => await OpenTabAsync("about:blank", true));
         _reopenTab = AddIcon(tabActions, ToolbarIcon.Reopen, "Reopen closed tab (Ctrl+Shift+T)",
             async (_, _) => await ReopenClosedTabAsync());
+        _restoreBrowserTabs = AddIcon(tabActions, ToolbarIcon.RestoreTabs, "恢复上次标签",
+            async (_, _) => await RestoreBrowserTabsAsync());
         var addressBox = new Panel { Dock = DockStyle.Fill, Padding = new Padding(5, 6, 5, 6) };
         var addressSurface = new Panel
         {
@@ -237,11 +257,12 @@ internal sealed partial class MainForm : BorderlessWindow
         }
     }
 
-    private BrowserPane AddPane(bool player, int? tabIndex = null, bool select = true)
+    private BrowserPane AddPane(bool player, int? tabIndex = null, bool select = true, WallWindow? wall = null)
     {
         var pane = new BrowserPane(++_nextId, _log);
         pane.CloseRequested += RemovePane;
         pane.GroupPlaybackRequested += AllAsync;
+        pane.MuteChanged += UpdateGroupControls;
         pane.DetachRequested += TogglePopout;
         pane.WallDropRequested += DropVideo;
         pane.ShortcutRequested += keys =>
@@ -255,9 +276,14 @@ internal sealed partial class MainForm : BorderlessWindow
             return true;
         };
         if (player)
-            AddPlayer(pane);
+            AddPlayer(pane, wall);
         else
         {
+            if (_bossHidden)
+            {
+                _bossMuteStates[pane] = pane.IsMuted;
+                pane.SetMuted(true);
+            }
             var tab = new BrowserTabPage("新标签页") { Tag = pane };
             tab.Controls.Add(pane);
             _tabs.Add(pane, tab);
@@ -311,12 +337,18 @@ internal sealed partial class MainForm : BorderlessWindow
                 BeginInvoke((MethodInvoker)(async () => await OpenDirectAsync(uri)));
             }
             if (!e.Cancel && pane.IsPlayer)
+            {
                 pane.CancelPageFullscreen();
+                pane.ResetPlaybackSample();
+            }
         };
         pane.Core.NavigationCompleted += (_, e) =>
         {
             if (_closing || pane.IsDisposed)
                 return;
+            if (_tabs.TryGetValue(pane, out var loadingTab) &&
+                e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
+                loadingTab.PendingAddress = null;
             _log.Write("navigation_completed", new { pane.Id, pane.IsPlayer, e.IsSuccess,
                 error = e.IsSuccess ? null : e.WebErrorStatus.ToString(),
                 http = e.HttpStatusCode });
@@ -417,6 +449,7 @@ internal sealed partial class MainForm : BorderlessWindow
             await InitializeAsync(pane);
             if (_closing || pane.IsDisposed)
                 return null;
+            _tabs[pane].PendingAddress = address;
             pane.Core.Navigate(address);
             UpdateFileButtons();
             if (focusAddress)
@@ -439,21 +472,28 @@ internal sealed partial class MainForm : BorderlessWindow
         }
     }
 
-    private async Task OpenDirectAsync(string address)
+    internal async Task<bool> OpenDirectAsync(string address, double? resumeSeconds = null, WallWindow? wall = null,
+        bool autoPlay = false)
     {
         if (_closing)
-            return;
+            return false;
         if (_players.Count >= TotalCapacity)
         {
             ShowStatus("Player limit reached. Close a player to continue.");
-            return;
+            return false;
         }
-        var pane = AddPane(player: true);
+        var pane = AddPane(player: true, wall: wall);
         try
         {
             await InitializeAsync(pane);
-            if (!_closing && !pane.IsDisposed)
-                pane.Core.Navigate(address);
+            if (_closing || pane.IsDisposed)
+                return false;
+            if (resumeSeconds is > 1 and < double.PositiveInfinity)
+                AttachPlaybackResume(pane, address, resumeSeconds.Value);
+            pane.Core.Navigate(address);
+            if (autoPlay)
+                await StartCloudPlayerAsync(pane, address);
+            return true;
         }
         catch (Exception ex)
         {
@@ -463,6 +503,7 @@ internal sealed partial class MainForm : BorderlessWindow
                 ShowStatus("Could not open the 115 player. Try again.");
                 _log.Write("player_open_failed", new { type = ex.GetType().Name });
             }
+            return false;
         }
     }
 
@@ -480,13 +521,17 @@ internal sealed partial class MainForm : BorderlessWindow
         _ = pane.ApplyPageFullscreenAsync();
     }
 
-    private void AddPlayer(BrowserPane pane)
+    private void AddPlayer(BrowserPane pane, WallWindow? wall = null)
     {
-        pane.MakePlayer(muted: _bossHidden || _players.Count > 0);
+        var defaultMuted = _gridSettings.DefaultMuted;
+        if (_bossHidden)
+            _bossMuteStates[pane] = defaultMuted;
+        pane.MakePlayer(muted: _bossHidden || defaultMuted);
         _players.Add(pane);
+        UpdateGroupControls();
         if (_players.Count == 1)
             _playbackTimer.Start();
-        var wall = PickWall() ?? CreateWall();
+        wall ??= PickWall();
         wall.Players.Add(pane);
         LayoutWall(wall);
         ShowWall(wall, activate: false);
@@ -501,7 +546,7 @@ internal sealed partial class MainForm : BorderlessWindow
             return;
         if (pane.Popout is { } window)
         {
-            var wall = PickWall() ?? CreateWall();
+            var wall = PickWall();
             RememberPopout(window);
             window.Controls.Remove(pane);
             pane.Popout = null;
@@ -523,7 +568,7 @@ internal sealed partial class MainForm : BorderlessWindow
     {
         var occupied = _players.Select(player => player.Popout?.PlacementSlot).ToHashSet();
         var slot = Enumerable.Range(1, TotalCapacity).First(candidate => !occupied.Contains(candidate));
-        var window = new PlayerWindow(this, pane.Id, slot);
+        var window = new PlayerWindow(pane.Id, slot);
         _windowLayouts.Get(PopoutKey(slot))?.Restore(window);
         TrackPlacement(window);
         pane.SetWallFullscreen(false);
@@ -539,16 +584,39 @@ internal sealed partial class MainForm : BorderlessWindow
             }
         };
         if (!_bossHidden)
-            window.Show(this);
+            window.Show();
     }
 
     private void LayoutWall(WallWindow wall)
     {
         var _wall = wall.Grid;
         var _docked = wall.Players;
-        var columns = _gridSettings.Automatic ? (_docked.Count <= 1 ? 1 : _docked.Count <= 4 ? 2 : 3) : _gridSettings.Columns;
-        var rows = _gridSettings.Automatic ? Math.Max(1, (_docked.Count + columns - 1) / columns) : _gridSettings.Rows;
-        wall.MinimumSize = new Size(Math.Max(640, columns * 150 + 12), Math.Max(360, rows * 100 + 56));
+        var (columns, rows) = _gridSettings.Dimensions(wall.PortraitLayout, _docked.Count);
+        var slots = new Dictionary<BrowserPane, int>();
+        var occupied = new HashSet<int>();
+        if (UsesFixedGrid(wall) && columns == _wall.ColumnCount && rows == _wall.RowCount)
+        {
+            foreach (var pane in _docked.Where(pane => pane.Parent == _wall))
+            {
+                var cell = _wall.GetCellPosition(pane);
+                if (cell.Column >= 0 && cell.Column < columns && cell.Row >= 0 && cell.Row < rows &&
+                    occupied.Add(cell.Row * columns + cell.Column))
+                    slots.Add(pane, cell.Row * columns + cell.Column);
+            }
+        }
+        var nextSlot = 0;
+        foreach (var pane in _docked)
+        {
+            if (slots.ContainsKey(pane))
+                continue;
+            while (occupied.Contains(nextSlot))
+                nextSlot++;
+            slots.Add(pane, nextSlot++);
+        }
+        _docked.Sort((left, right) => slots[left].CompareTo(slots[right]));
+        var working = Screen.FromRectangle(wall.Bounds).WorkingArea;
+        wall.MinimumSize = new Size(Math.Min(working.Width, Math.Max(360, columns * 150 + 12)),
+            Math.Min(working.Height, Math.Max(300, rows * 100 + 56)));
         _wall.SuspendLayout();
         try
         {
@@ -560,13 +628,14 @@ internal sealed partial class MainForm : BorderlessWindow
                 _wall.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / columns));
             for (var i = 0; i < rows; i++)
                 _wall.RowStyles.Add(new RowStyle(SizeType.Percent, 100f / rows));
-            for (var i = 0; i < _docked.Count; i++)
+            foreach (var pane in _docked)
             {
-                var pane = _docked[i];
-                var position = new TableLayoutPanelCellPosition(i % columns, i / columns);
+                var slot = slots[pane];
+                var position = new TableLayoutPanelCellPosition(slot % columns, slot / columns);
                 if (pane.Parent != _wall)
-                    _wall.Controls.Add(pane);
-                _wall.SetCellPosition(pane, position);
+                    _wall.Controls.Add(pane, position.Column, position.Row);
+                else
+                    _wall.SetCellPosition(pane, position);
                 pane.SetWallFullscreen(wall.Fullscreen);
                 pane.Margin = new Padding(!wall.Fullscreen && _docked.Count > 1 ? 1 : 0);
             }
@@ -593,11 +662,10 @@ internal sealed partial class MainForm : BorderlessWindow
             return;
         RemoveTab(pane);
         _players.Remove(pane);
+        _bossMuteStates.Remove(pane);
         if (_players.Count == 0)
         {
             _playbackTimer.Stop();
-            foreach (var wall in _walls)
-                wall.SetGroupPlayback(false, false);
         }
         if (WallFor(pane) is { } source)
             RemoveFromWall(source, pane);
@@ -611,6 +679,7 @@ internal sealed partial class MainForm : BorderlessWindow
         else
             pane.Parent?.Controls.Remove(pane);
         pane.Dispose();
+        UpdateGroupControls();
         UpdateFileButtons();
         _log.Write("pane_closed", new { pane.Id, players = _players.Count });
     }
@@ -828,16 +897,12 @@ internal sealed partial class MainForm : BorderlessWindow
         if (_bossHidden)
             return;
         if (wall == _wallWindow && !_wallPlaced)
-        {
-            var placement = _windowLayouts.Get("wall");
-            if (placement != null)
-                placement.Restore(_wallWindow);
-            else
-                _wallWindow.PlaceBeside(this);
-            _wallPlaced = true;
-        }
+            OpenWallOn(OrderedWallDisplays()[0]);
         if (!wall.Visible)
+        {
             wall.Show();
+            wall.CompletePlacement();
+        }
         if (wall == _wallWindow && _restoreWallFullscreen && wall.Players.Count > 0)
         {
             _restoreWallFullscreen = false;
@@ -908,7 +973,7 @@ internal sealed partial class MainForm : BorderlessWindow
         foreach (var pane in wall.Players)
         {
             var hovered = position is { } point && pane.RectangleToScreen(pane.ClientRectangle).Contains(point);
-            pane.UpdateWallHover(hovered, now);
+            pane.UpdateWallHover(hovered ? position : null, now);
         }
     }
 
@@ -926,6 +991,8 @@ internal sealed partial class MainForm : BorderlessWindow
         _forward.Enabled = core?.CanGoForward == true;
         _reload.Enabled = core != null;
         _reopenTab.Enabled = _environment != null && _browserData.LastClosed != null && !_reopeningTab;
+        _restoreBrowserTabs.Enabled = !_closing && _primary?.View.CoreWebView2 != null &&
+            _previousBrowserTabs.Length > 0 && !_restoringBrowserTabs;
         UpdateBookmarkIcon();
         _showWall.Enabled = !_closing;
     }
@@ -940,12 +1007,7 @@ internal sealed partial class MainForm : BorderlessWindow
             await Task.WhenAll(_players.Select(pane => pane.SyncPlaybackAsync()));
             if (_closing)
                 return;
-            var allPlaying = _players.Count != 0 && _players.All(pane => pane.Playing == true);
-            var allPaused = _players.Count != 0 && _players.All(pane => pane.Playing == false);
-            foreach (var pane in _players)
-                pane.SetGroupPlayback(allPlaying, allPaused);
-            foreach (var wall in _walls)
-                wall.SetGroupPlayback(allPlaying, allPaused);
+            UpdateGroupControls();
         }
         finally
         {
@@ -953,9 +1015,30 @@ internal sealed partial class MainForm : BorderlessWindow
         }
     }
 
+    private void UpdateGroupControls()
+    {
+        var anyPlaying = _players.Any(pane => pane.Playing == true);
+        var allMuted = _players.Count > 0 && _players.All(pane => pane.IsMuted);
+        foreach (var pane in _players)
+            pane.SetGroupControls(anyPlaying, allMuted);
+        foreach (var wall in _walls)
+            wall.SetGroupControls(_players.Count > 0, anyPlaying, allMuted);
+    }
+
     private async Task AllAsync(string command)
     {
         var panes = _players.ToArray();
+        if (_closing || _bossHidden || panes.Length == 0)
+            return;
+        if (command == "mute")
+        {
+            var mute = panes.Any(pane => !pane.IsMuted);
+            foreach (var pane in panes)
+                pane.SetMuted(mute);
+            return;
+        }
+        if (command == "toggle")
+            command = panes.Any(pane => pane.Playing == true) ? "pause" : "play";
         var results = await Task.WhenAll(panes.Select(pane => pane.CommandAsync(command)));
         await SyncPlaybackStatesAsync();
         if (!_closing)
@@ -973,10 +1056,15 @@ internal sealed partial class MainForm : BorderlessWindow
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         _closing = true;
+        _cleanupStopped.Cancel();
+        CancelCloudPlayback();
+        CancelCloudMoves();
         if (_hotkeyId != 0)
             UnregisterHotKey(Handle, _hotkeyId);
         _cloudBrowser?.Dispose();
         _layoutTimer.Stop();
+        SaveBrowserTabs();
+        SaveLastPlayback();
         SaveWindowLayout();
         _browserData.Flush();
         _loginRequest?.Cancel();

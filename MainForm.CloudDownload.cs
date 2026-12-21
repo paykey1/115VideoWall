@@ -112,12 +112,34 @@ internal sealed partial class MainForm
                     var pane = await PrepareCloudBrowserAsync();
                     if (pane == null || _closing)
                         continue;
-                    var result = await CloudDownload.AddAsync(pane, _site, address, CanShowCloudToast);
+                    var cleanup = await SnapshotCleanupAsync(pane, address);
+                    var autoPlay = _gridSettings.AutoPlayCloudDownloads;
+                    var promptRename = _gridSettings.PromptRenameCloudVideo;
+                    var promptMove = _gridSettings.PromptMoveCloudVideo;
+                    var hash = autoPlay || promptRename || promptMove ? CloudCleanupClient.LinkHash(address) : null;
+                    var playback = hash == null ? CancellationToken.None :
+                        (_cloudPlayback ??= new CancellationTokenSource()).Token;
+                    var snapshot = hash == null ? null :
+                        await SnapshotPlaybackAsync(pane, cleanup?.RootId, playback);
+                    if (_closing)
+                        return;
+                    var result = await CloudDownload.AddAsync(pane, _site, address, CanShowCloudToast,
+                        readTaskHash: snapshot?.Existing == null && hash?.Length == 32);
                     _cloudNeedsHome = result.Outcome is "Unavailable" or "115NotReady" or "NoResponse";
                     _log.Write("cloud_download_result", new { pane.Id, outcome = result.Outcome,
                         result.HttpStatus, captured = result.Image != null });
                     if (result.Image is { } image)
                         ShowCloudToast(image);
+                    Task? automaticCleanup = null;
+                    if (cleanup != null && result.Outcome == "Created")
+                    {
+                        var monitoring = ObserveCleanupAsync(cleanup);
+                        if (cleanup.Options.Mode == CleanupMode.Automatic)
+                            automaticCleanup = monitoring;
+                    }
+                    if (hash != null && snapshot != null && !playback.IsCancellationRequested && result.Outcome == "Created")
+                        _ = ObserveCloudPlaybackAsync(pane, hash, result.TaskHash, snapshot, autoPlay, promptRename,
+                            promptMove, automaticCleanup, playback);
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException or TimeoutException)
                 {

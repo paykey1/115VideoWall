@@ -9,8 +9,26 @@ internal static class Program
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
 
 #if DEBUG
+        if (args.Length == 2 && args[0] == "--smoke-maximize")
+            return SmokeTest.VerifyWallMaximize(args[1]);
         if (args.Length == 3 && args[0] == "--smoke")
             return SmokeTest.Run(new Uri(args[1]), args[2]);
+        if (args.Length == 3 && args[0] == "--smoke-resume")
+            return SmokeTest.VerifyPlaybackResume(new Uri(args[1]), args[2]);
+        if (args.Length == 3 && args[0] == "--smoke-browser-tabs")
+            return SmokeTest.VerifyBrowserTabSession(new Uri(args[1]), args[2]);
+        if (args.Length == 3 && args[0] == "--smoke-history")
+            return SmokeTest.VerifyHistoryWindow(new Uri(args[1]), args[2]);
+        if (args.Length == 3 && args[0] == "--smoke-cleanup")
+            return SmokeTest.VerifyCloudCleanup(new Uri(args[1]), args[2]);
+        if (args.Length == 3 && args[0] == "--smoke-displays")
+            return SmokeTest.VerifyWallDisplays(new Uri(args[1]), args[2]);
+        if (args.Length == 2 && args[0] == "--smoke-overlay")
+            return SmokeTest.VerifyOverlay(args[1]);
+        if (args.Length == 2 && args[0] == "--smoke-window-moves")
+            return SmokeTest.VerifyWindowMoves(args[1]);
+        if (args.Length == 2 && args[0] == "--smoke-mute")
+            return SmokeTest.VerifyMuteSettings(args[1]);
         if (args.Length == 4 && args[0] == "--smoke-restart")
             return SmokeTest.VerifyRestart(new Uri(args[1]), args[2], args[3]);
         if (args.Length == 2 && args[0] == "--probe-official")

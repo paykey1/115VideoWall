@@ -5,7 +5,7 @@ namespace VideoWall115;
 internal enum ToolbarIcon
 {
     Back, Forward, Refresh, Files, Wall, Logs, NewTab, CloseTab, Minimize, Maximize, CloseWindow,
-    Play, Pause, PlayAll, PauseAll, BackTen, ForwardTen, Volume, Muted, PopOut, Dock, Settings, Star, Starred, History, Reopen,
+    Play, Pause, PlayAll, PauseAll, BackTen, ForwardTen, Volume, Muted, VolumeAll, MutedAll, PopOut, Dock, Settings, Star, Starred, History, Reopen, RestoreTabs,
 }
 
 internal sealed class ToolbarIconButton : Button
@@ -124,6 +124,11 @@ internal sealed class ToolbarIconButton : Button
                 Line(9, 7, 4, 12, 9, 17);
                 graphics.DrawArc(pen, 6, 5, 14, 14, -94, 226);
                 break;
+            case ToolbarIcon.RestoreTabs:
+                Line(8, 5, 20, 5, 20, 15);
+                Box(4, 9, 12, 11);
+                Line(7, 14, 12, 14);
+                break;
             case ToolbarIcon.NewTab:
                 Line(5, 12, 19, 12);
                 Line(12, 5, 12, 19);
@@ -168,8 +173,12 @@ internal sealed class ToolbarIconButton : Button
                 break;
             case ToolbarIcon.Volume:
             case ToolbarIcon.Muted:
+            case ToolbarIcon.VolumeAll:
+            case ToolbarIcon.MutedAll:
                 Line(4, 9, 8, 9, 13, 5, 13, 19, 8, 15, 4, 15, 4, 9);
-                if (_icon == ToolbarIcon.Muted)
+                if (_icon is ToolbarIcon.VolumeAll or ToolbarIcon.MutedAll)
+                    Line(1, 10, 1, 14);
+                if (_icon is ToolbarIcon.Muted or ToolbarIcon.MutedAll)
                 {
                     Line(17, 10, 22, 15);
                     Line(22, 10, 17, 15);

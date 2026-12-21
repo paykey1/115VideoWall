@@ -11,12 +11,15 @@ internal sealed class BrowserPane : UserControl
     private readonly ToolTip _controlTips = new() { InitialDelay = 320, ReshowDelay = 120 };
     private readonly RunLog _log;
     private readonly Panel _top;
-    private bool _initialMute;
+    internal bool IsMuted { get; private set; }
     private CancellationTokenSource? _pageFullscreen;
     private bool _immersive;
-    private bool _hovered;
+    private Point? _toolbarPointer;
     private long? _hideToolbarAt;
+    private double? _sampledPosition;
+    private int _playbackRevision;
     private Point? _dragOrigin;
+    private VideoDragPreview? _dragPreview;
 
     // The 115 player keeps the webpage-wide and monitor-wide buttons separate.
     private const string EnableWebFullscreen = """
@@ -55,8 +58,9 @@ internal sealed class BrowserPane : UserControl
     internal PlayerWindow? Popout { get; set; }
     internal ToolbarIconButton MoveButton { get; }
     internal ToolbarIconButton PlaybackButton { get; }
-    internal ToolbarIconButton PlayAllButton { get; }
-    internal ToolbarIconButton PauseAllButton { get; }
+    internal ToolbarIconButton GroupPlaybackButton { get; }
+    internal ToolbarIconButton GroupMuteButton { get; }
+    internal event Action? MuteChanged;
     internal bool? Playing { get; private set; }
     internal bool ToolbarVisible => _top.Visible;
     internal IntPtr ToolbarHandle => _top.Handle;
@@ -86,8 +90,8 @@ internal sealed class BrowserPane : UserControl
         PlaybackButton = Add(controls, ToolbarIcon.Play, "播放", async (_, _) => await CommandAsync("toggle"));
         Add(controls, ToolbarIcon.BackTen, "后退 10 秒", async (_, _) => await CommandAsync("back"));
         Add(controls, ToolbarIcon.ForwardTen, "前进 10 秒", async (_, _) => await CommandAsync("forward"));
-        PlayAllButton = Add(controls, ToolbarIcon.PlayAll, "全体播放", async (_, _) => await RequestGroupAsync("play"));
-        PauseAllButton = Add(controls, ToolbarIcon.PauseAll, "全体暂停", async (_, _) => await RequestGroupAsync("pause"));
+        GroupPlaybackButton = Add(controls, ToolbarIcon.PlayAll, "全部播放", async (_, _) => await RequestGroupAsync("toggle"));
+        GroupMuteButton = Add(controls, ToolbarIcon.VolumeAll, "全部静音", async (_, _) => await RequestGroupAsync("mute"));
         _mute = Add(controls, ToolbarIcon.Volume, "静音", (_, _) => ToggleMute());
         MoveButton = Add(controls, ToolbarIcon.PopOut, "移到独立窗口", (_, _) => DetachRequested?.Invoke(this));
         Add(controls, ToolbarIcon.CloseTab, "关闭视频", (_, _) => CloseRequested?.Invoke(this));
@@ -112,6 +116,7 @@ internal sealed class BrowserPane : UserControl
         };
         Disposed += (_, _) =>
         {
+            FinishDrag();
             CancelPageFullscreen();
             _controlTips.Dispose();
         };
@@ -128,20 +133,71 @@ internal sealed class BrowserPane : UserControl
             }
         };
         _caption.Cursor = Cursors.SizeAll;
-        _controlTips.SetToolTip(_caption, "拖动标题可将视频移到另一面墙，或在墙外新建视频墙");
+        _controlTips.SetToolTip(_caption, "拖动标题可交换位置、移动到另一面墙或在墙外新建视频墙");
+        MouseMove += (_, e) =>
+        {
+            var point = PointToScreen(e.Location);
+            if (_dragOrigin is not { } origin)
+                return;
+            if (_dragPreview is { } active)
+            {
+                active.Follow(point);
+                return;
+            }
+            if (!OutsideDragThreshold(origin, point))
+                return;
+            var preview = new VideoDragPreview(_caption.Text, DeviceDpi);
+            _dragPreview = preview;
+            preview.Follow(point);
+            preview.Show();
+            _ = CaptureDragFrameAsync(preview);
+        };
         MouseUp += (_, e) =>
         {
             if (e.Button != MouseButtons.Left || _dragOrigin is not { } origin)
                 return;
-            _dragOrigin = null;
-            Capture = false;
-            var size = SystemInformation.DragSize;
-            var threshold = new Rectangle(origin.X - size.Width / 2, origin.Y - size.Height / 2, size.Width, size.Height);
             var point = PointToScreen(e.Location);
-            if (!threshold.Contains(point))
+            FinishDrag();
+            Capture = false;
+            if (OutsideDragThreshold(origin, point))
                 WallDropRequested?.Invoke(this, point);
         };
-        MouseCaptureChanged += (_, _) => { if (!Capture) _dragOrigin = null; };
+        MouseCaptureChanged += (_, _) => { if (!Capture) FinishDrag(); };
+        VisibleChanged += (_, _) => { if (!Visible && _dragOrigin.HasValue) Capture = false; };
+    }
+
+    private static bool OutsideDragThreshold(Point origin, Point location)
+    {
+        var size = SystemInformation.DragSize;
+        var area = new Rectangle(origin.X - size.Width / 2, origin.Y - size.Height / 2, size.Width, size.Height);
+        return !area.Contains(location);
+    }
+
+    private void FinishDrag()
+    {
+        _dragOrigin = null;
+        _dragPreview?.Dispose();
+        _dragPreview = null;
+    }
+
+    private async Task CaptureDragFrameAsync(VideoDragPreview preview)
+    {
+        if (View.CoreWebView2 is not { } core)
+            return;
+        try
+        {
+            using var image = new MemoryStream();
+            await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Jpeg, image);
+            if (!preview.IsDisposed && image.Length > 0)
+            {
+                image.Position = 0;
+                preview.SetFrame(image);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or System.Runtime.InteropServices.COMException)
+        {
+            // The preview can keep its title card when the page has no capturable frame.
+        }
     }
 
     internal event Action<BrowserPane, Point>? WallDropRequested;
@@ -175,15 +231,14 @@ internal sealed class BrowserPane : UserControl
         Core.DocumentTitleChanged += (_, _) =>
         {
             if (IsPlayer && !string.IsNullOrWhiteSpace(Core.DocumentTitle))
-                _caption.Text = Core.DocumentTitle;
+                _caption.Text = PlayerTitle.FileName(Core.DocumentTitle);
         };
         Core.ProcessFailed += (_, e) =>
         {
             _log.Write("webview_process_failed", new { id = Id, kind = e.ProcessFailedKind.ToString() });
             _caption.Text = "播放器进程异常，请关闭后重开";
         };
-        if (IsPlayer)
-            SetMuted(_initialMute);
+        Core.IsMuted = IsMuted;
     }
 
     internal void MakePlayer(bool muted)
@@ -191,13 +246,12 @@ internal sealed class BrowserPane : UserControl
         if (IsPlayer)
             return;
         IsPlayer = true;
-        _initialMute = muted;
+        SetMuted(muted);
         _top.Visible = true;
         if (View.CoreWebView2 != null)
         {
             if (!string.IsNullOrWhiteSpace(Core.DocumentTitle))
-                _caption.Text = Core.DocumentTitle;
-            SetMuted(muted);
+                _caption.Text = PlayerTitle.FileName(Core.DocumentTitle);
         }
     }
 
@@ -206,7 +260,7 @@ internal sealed class BrowserPane : UserControl
         if (enabled == _immersive)
             return;
         _immersive = enabled;
-        _hovered = false;
+        _toolbarPointer = null;
         _hideToolbarAt = null;
         SuspendLayout();
         try
@@ -232,30 +286,24 @@ internal sealed class BrowserPane : UserControl
         }
     }
 
-    internal void UpdateWallHover(bool hovered, long now)
+    internal void UpdateWallHover(Point? position, long now)
     {
         if (!_immersive)
             return;
-        if (hovered)
+        if (position != _toolbarPointer)
         {
-            _hovered = true;
+            _toolbarPointer = position;
+            if (position.HasValue || _hideToolbarAt.HasValue)
+                _hideToolbarAt = now + 1000;
+        }
+        if (_hideToolbarAt <= now)
             _hideToolbarAt = null;
-            if (!_top.Visible)
-            {
-                _top.Visible = true;
-                _top.BringToFront();
-            }
-        }
-        else if (_hovered)
-        {
-            _hovered = false;
-            _hideToolbarAt = now + 1000;
-        }
-        else if (_hideToolbarAt <= now)
-        {
-            _hideToolbarAt = null;
-            _top.Visible = false;
-        }
+        var visible = _dragOrigin.HasValue || _hideToolbarAt.HasValue;
+        if (_top.Visible == visible)
+            return;
+        _top.Visible = visible;
+        if (visible)
+            _top.BringToFront();
     }
 
     internal void CancelPageFullscreen()
@@ -303,23 +351,38 @@ internal sealed class BrowserPane : UserControl
     private void ToggleMute()
     {
         if (View.CoreWebView2 != null)
-            SetMuted(!Core.IsMuted);
+            SetMuted(!IsMuted);
     }
 
-    private void SetMuted(bool value)
+    internal void SetMuted(bool value)
     {
-        Core.IsMuted = value;
+        var changed = IsMuted != value;
+        IsMuted = value;
         _mute.SetIcon(value ? ToolbarIcon.Muted : ToolbarIcon.Volume, value ? "取消静音" : "静音");
+        if (View.CoreWebView2 is { } core)
+        {
+            try
+            {
+                core.IsMuted = value;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
+            {
+                _log.Write("player_mute_failed", new { Id, muted = value, errorType = ex.GetType().Name });
+            }
+        }
+        if (changed)
+            MuteChanged?.Invoke();
     }
 
     internal async Task SilenceAsync()
     {
-        if (IsDisposed || View.CoreWebView2 == null)
+        if (IsDisposed)
             return;
         try
         {
             SetMuted(true);
-            await RunInPageAsync("(() => { for (const media of document.querySelectorAll('video, audio')) media.pause(); return false; })()");
+            if (View.CoreWebView2 != null)
+                await RunInPageAsync("(() => { for (const media of document.querySelectorAll('video, audio')) media.pause(); return false; })()");
         }
         catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
         {
@@ -358,11 +421,21 @@ internal sealed class BrowserPane : UserControl
             return;
         try
         {
-            var result = await FindPageResultAsync(VideoScript("return v.paused || v.ended ? 0 : 1;"),
-                value => value == "0" || value == "1");
-            if (IsDisposed)
+            var revision = _playbackRevision;
+            var result = await FindPageResultAsync(VideoScript("return { playing: !v.paused && !v.ended, seconds: v.currentTime };"),
+                value => value.StartsWith('{'));
+            if (IsDisposed || revision != _playbackRevision)
                 return;
-            Playing = result == null ? null : result == "1";
+            Playing = null;
+            if (result != null)
+            {
+                using var sample = System.Text.Json.JsonDocument.Parse(result);
+                var media = sample.RootElement;
+                Playing = media.GetProperty("playing").GetBoolean();
+                if (media.GetProperty("seconds").ValueKind == System.Text.Json.JsonValueKind.Number &&
+                    media.GetProperty("seconds").TryGetDouble(out var seconds) && double.IsFinite(seconds) && seconds >= 0)
+                    _sampledPosition = seconds;
+            }
             PlaybackButton.SetIcon(Playing == true ? ToolbarIcon.Pause : ToolbarIcon.Play,
                 Playing == true ? "暂停" : "播放");
         }
@@ -372,10 +445,53 @@ internal sealed class BrowserPane : UserControl
         }
     }
 
-    internal void SetGroupPlayback(bool allPlaying, bool allPaused)
+    internal double? PendingResumePosition { get; set; }
+    internal double? PlaybackPosition => PendingResumePosition ?? _sampledPosition;
+
+    internal void ResetPlaybackSample()
     {
-        PlayAllButton.SetHighlighted(allPlaying);
-        PauseAllButton.SetHighlighted(allPaused);
+        _playbackRevision++;
+        _sampledPosition = null;
+    }
+
+    internal async Task<bool> ResumeAtAsync(double seconds)
+    {
+        if (!double.IsFinite(seconds) || seconds <= 1 || IsDisposed || View.CoreWebView2 == null)
+            return false;
+        var revision = _playbackRevision;
+        var source = Core.Source;
+        var position = System.Text.Json.JsonSerializer.Serialize(seconds);
+        var script = VideoScript($$"""
+            if (v.readyState < 1 || !Number.isFinite(v.duration) || v.duration <= 0 || !v.seekable.length)
+                return null;
+            const target = Math.min({{position}}, Math.max(0, v.duration - 0.25));
+            if (v.seeking) return 0;
+            if (Math.abs(v.currentTime - target) <= 0.75) return 1;
+            v.currentTime = target;
+            return 0;
+            """);
+        try
+        {
+            for (var attempt = 0; attempt < 80 && !IsDisposed && revision == _playbackRevision && Core.Source == source; attempt++)
+            {
+                if (await FindPageResultAsync(script, value => value is "0" or "1") == "1")
+                {
+                    await SyncPlaybackAsync();
+                    return true;
+                }
+                await Task.Delay(250);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+        }
+        return false;
+    }
+
+    internal void SetGroupControls(bool anyPlaying, bool allMuted)
+    {
+        GroupPlaybackButton.SetIcon(anyPlaying ? ToolbarIcon.PauseAll : ToolbarIcon.PlayAll, anyPlaying ? "全部暂停" : "全部播放");
+        GroupMuteButton.SetIcon(allMuted ? ToolbarIcon.MutedAll : ToolbarIcon.VolumeAll, allMuted ? "全部打开声音" : "全部静音");
     }
 
     private Task RequestGroupAsync(string command) =>

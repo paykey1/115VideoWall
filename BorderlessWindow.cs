@@ -80,7 +80,11 @@ internal class BorderlessWindow : Form
 
     internal void MaximizeOnCurrentScreen()
     {
-        MaximizedBounds = Screen.FromRectangle(Bounds).WorkingArea;
+        var monitor = Screen.FromRectangle(Bounds);
+        var area = monitor.WorkingArea;
+        // Windows adds the target monitor's origin when applying the maximized position.
+        MaximizedBounds = new Rectangle(area.X - monitor.Bounds.X, area.Y - monitor.Bounds.Y,
+            area.Width, area.Height);
         WindowState = FormWindowState.Maximized;
     }
 

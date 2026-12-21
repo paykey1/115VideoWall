@@ -21,6 +21,7 @@ internal sealed partial class MainForm
     private int _hotkeyId;
     private bool _bossHidden;
     private Form[] _bossWindows = [];
+    private readonly Dictionary<BrowserPane, bool> _bossMuteStates = [];
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);
@@ -134,7 +135,7 @@ internal sealed partial class MainForm
         body.Controls.Add(actions);
         body.Controls.Add(new Label
         {
-            Text = "停止播放并静音，隐藏所有窗口。\n再次按下快捷键可恢复窗口，视频保持暂停。",
+            Text = "暂停播放并静音，隐藏所有窗口。\n再次按下快捷键恢复窗口和原来的静音状态，视频保持暂停。",
             AutoSize = true, ForeColor = Palette.Muted, Margin = new Padding(3, 9, 0, 0),
         });
         body.Controls.Add(status);
@@ -172,6 +173,10 @@ internal sealed partial class MainForm
         if (_bossHidden)
         {
             _bossHidden = false;
+            foreach (var (pane, muted) in _bossMuteStates)
+                if (!pane.IsDisposed)
+                    pane.SetMuted(muted);
+            _bossMuteStates.Clear();
             foreach (var window in _bossWindows)
                 if (!window.IsDisposed)
                     window.Show();
@@ -183,7 +188,10 @@ internal sealed partial class MainForm
         _bossHidden = true;
         var forms = Application.OpenForms.Cast<Form>().Where(window => window.Visible).ToArray();
         _bossWindows = forms.Where(window => !window.Modal && window is not CloudToastWindow).ToArray();
-        var silencing = Task.WhenAll(_players.Concat(_tabs.Keys).Distinct().Select(pane => pane.SilenceAsync()));
+        var panes = _players.Concat(_tabs.Keys).Distinct().Where(pane => !pane.IsDisposed).ToArray();
+        foreach (var pane in panes)
+            _bossMuteStates[pane] = pane.IsMuted;
+        var silencing = Task.WhenAll(panes.Select(pane => pane.SilenceAsync()));
         foreach (var window in forms.Reverse())
         {
             if (window.Modal || window is CloudToastWindow)

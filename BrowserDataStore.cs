@@ -2,6 +2,7 @@ namespace VideoWall115;
 
 internal sealed record BrowserPage(string Address, string Title, DateTimeOffset Time);
 internal sealed record ClosedPage(BrowserPage Page, int Index);
+internal enum BookmarkEditResult { Saved, InvalidAddress, DuplicateAddress, Missing, WriteFailed }
 
 internal sealed class BrowserDataStore : IDisposable
 {
@@ -84,6 +85,30 @@ internal sealed class BrowserDataStore : IDisposable
     {
         if (_data.Bookmarks.RemoveAll(page => page.Address == address) != 0)
             ScheduleSave();
+    }
+
+    internal BookmarkEditResult UpdateBookmark(BrowserPage original, string address, string title)
+    {
+        var index = _data.Bookmarks.IndexOf(original);
+        if (index < 0)
+            return BookmarkEditResult.Missing;
+        if (!CanRemember(address) || !SitePolicy.TryWebAddress(address, out var uri))
+            return BookmarkEditResult.InvalidAddress;
+        address = uri.AbsoluteUri;
+        if (!CanRemember(address))
+            return BookmarkEditResult.InvalidAddress;
+        if (_data.Bookmarks.Where((_, itemIndex) => itemIndex != index)
+            .Any(page => SitePolicy.TryWebAddress(page.Address, out var saved) && saved.AbsoluteUri == address))
+            return BookmarkEditResult.DuplicateAddress;
+        _data.Bookmarks[index] = MakePage(address, title) with { Time = original.Time };
+        if (!_file.TryWrite(_data))
+        {
+            _data.Bookmarks[index] = original;
+            return BookmarkEditResult.WriteFailed;
+        }
+        _dirty = false;
+        _saveTimer.Stop();
+        return BookmarkEditResult.Saved;
     }
 
     internal void RecordVisit(string address, string? title)

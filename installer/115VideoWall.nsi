@@ -6,7 +6,7 @@ RequestExecutionLevel user
 !include "WinVer.nsh"
 
 !define PRODUCT "115 视频墙"
-!define VERSION "1.0.0"
+!define VERSION "1.1.0"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ME115VideoWall"
 
 Name "${PRODUCT} ${VERSION}"
@@ -14,7 +14,7 @@ OutFile "${SETUP_FILE}"
 InstallDir "$LOCALAPPDATA\Programs\115VideoWall"
 InstallDirRegKey HKCU "${KEY}" "InstallLocation"
 SetCompressor /SOLID zlib
-VIProductVersion "1.0.0.0"
+VIProductVersion "1.1.0.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${PRODUCT}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${PRODUCT} 安装程序"
 VIAddVersionKey /LANG=2052 "ProductVersion" "${VERSION}"

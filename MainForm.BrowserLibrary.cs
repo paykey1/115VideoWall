@@ -2,6 +2,8 @@ namespace VideoWall115;
 
 internal sealed partial class MainForm
 {
+    private BrowserLibraryWindow? _historyWindow;
+
     private async Task RefreshFaviconAsync(BrowserPane pane)
     {
         if (!_tabs.TryGetValue(pane, out var tab))
@@ -135,7 +137,26 @@ internal sealed partial class MainForm
 
     private async Task OpenLibraryAsync(bool bookmarks)
     {
-        if (_libraryOpen || _closing)
+        if (_closing)
+            return;
+        if (!bookmarks)
+        {
+            if (_historyWindow is { IsDisposed: false } history)
+            {
+                if (history.WindowState == FormWindowState.Minimized)
+                    history.WindowState = FormWindowState.Normal;
+                history.Show();
+                history.Activate();
+                return;
+            }
+            history = new BrowserLibraryWindow(_browserData, bookmarks: false);
+            _historyWindow = history;
+            history.OpenRequested += async page => await OpenTabAsync(page.Address);
+            history.FormClosed += (_, _) => _historyWindow = null;
+            history.Show(this);
+            return;
+        }
+        if (_libraryOpen)
             return;
         _libraryOpen = true;
         try
@@ -144,8 +165,7 @@ internal sealed partial class MainForm
             var result = library.ShowDialog(this);
             if (!_closing)
             {
-                if (bookmarks)
-                    RefreshBookmarksBar();
+                RefreshBookmarksBar();
                 UpdateFileButtons();
                 if (result == DialogResult.OK && library.SelectedPage is { } page)
                     await OpenTabAsync(page.Address);

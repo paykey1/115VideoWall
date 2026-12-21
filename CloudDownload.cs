@@ -5,10 +5,10 @@ namespace VideoWall115;
 
 internal static class CloudDownload
 {
-    internal sealed record Notification(string Outcome, Bitmap? Image, int? HttpStatus);
+    internal sealed record Notification(string Outcome, Bitmap? Image, int? HttpStatus, string? TaskHash = null);
 
     internal static async Task<Notification> AddAsync(
-        BrowserPane pane, SitePolicy site, string magnet, Func<bool> needsImage)
+        BrowserPane pane, SitePolicy site, string magnet, Func<bool> needsImage, bool readTaskHash = false)
     {
         var submit = OfficialScript(site, $$"""
             const field = document.querySelector('textarea#js_offline_new_add');
@@ -122,6 +122,7 @@ internal static class CloudDownload
             return new Notification("Unavailable", null, null);
         var core = pane.Core;
         int? httpStatus = null;
+        Task<string?>? receipt = null;
         void KeepResultOnPage(object? sender, CoreWebView2NavigationStartingEventArgs e)
         {
             // 115 may redirect immediately after showing the success notification.
@@ -131,7 +132,11 @@ internal static class CloudDownload
         void OnResponse(object? sender, CoreWebView2WebResourceResponseReceivedEventArgs e)
         {
             if (e.Request.Method == "POST" && site.IsCloudTaskSubmission(e.Request.Uri))
+            {
                 httpStatus = e.Response.StatusCode;
+                if (readTaskHash && httpStatus == 200)
+                    receipt = ReadTaskHashAsync(e.Response);
+            }
         }
         core.WebResourceResponseReceived += OnResponse;
         core.NavigationStarting += KeepResultOnPage;
@@ -151,7 +156,8 @@ internal static class CloudDownload
                             Bitmap? image = null;
                             if (needsImage() && response.RootElement.TryGetProperty("clip", out var clip))
                                 image = await CaptureToastAsync(pane, clip);
-                            return new Notification(outcome, image, httpStatus);
+                            var hash = outcome == "Created" && receipt != null ? await receipt : null;
+                            return new Notification(outcome, image, httpStatus, hash);
                         }
                         await Task.Delay(100);
                     }
@@ -171,6 +177,43 @@ internal static class CloudDownload
             }
             if (CanContinue(pane, site))
                 await pane.RunInPageAsync(cleanup);
+        }
+    }
+
+    private static async Task<string?> ReadTaskHashAsync(CoreWebView2WebResourceResponseView response)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            using var stream = await response.GetContentAsync().WaitAsync(timeout.Token);
+            if (stream == null)
+                return null;
+            // WebView2's COM stream only supports reads at buffer offset zero.
+            using var body = new MemoryStream();
+            var buffer = new byte[4096];
+            int count;
+            while ((count = stream.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                if (body.Length + count > 65536 || timeout.IsCancellationRequested)
+                    return null;
+                body.Write(buffer, 0, count);
+            }
+            using var json = JsonDocument.Parse(body.ToArray());
+            var row = json.RootElement;
+            if (row.ValueKind != JsonValueKind.Object)
+                return null;
+            if (row.TryGetProperty("data", out var data) && !row.TryGetProperty("info_hash", out _))
+                row = data;
+            if (row.ValueKind == JsonValueKind.Array && row.GetArrayLength() == 1)
+                row = row[0];
+            var hash = CloudCleanupClient.Field(row, "info_hash");
+            return hash is { Length: 32 or 40 or 64 } && hash.All(Uri.IsHexDigit) ? hash : null;
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or InvalidOperationException or
+            OperationCanceledException or System.Runtime.InteropServices.COMException or NotSupportedException or
+            NotImplementedException)
+        {
+            return null;
         }
     }
 
